@@ -19,6 +19,30 @@ const ANDROID_KEY_EVENTS: Record<string, string> = Object.entries({
   Escape: "KEYCODE_ESCAPE",
   Home: "KEYCODE_HOME",
   Back: "KEYCODE_BACK",
+  Menu: "KEYCODE_MENU",
+  Search: "KEYCODE_SEARCH",
+  VolumeUp: "KEYCODE_VOLUME_UP",
+  VolumeDown: "KEYCODE_VOLUME_DOWN",
+  VolumeMute: "KEYCODE_VOLUME_MUTE",
+  Power: "KEYCODE_POWER",
+  Camera: "KEYCODE_CAMERA",
+  Call: "KEYCODE_CALL",
+  EndCall: "KEYCODE_ENDCALL",
+  DpadCenter: "KEYCODE_DPAD_CENTER",
+  Space: "KEYCODE_SPACE",
+  AppSwitch: "KEYCODE_APP_SWITCH",
+  Notification: "KEYCODE_NOTIFICATION",
+  Settings: "KEYCODE_SETTINGS",
+  BrightnessUp: "KEYCODE_BRIGHTNESS_UP",
+  BrightnessDown: "KEYCODE_BRIGHTNESS_DOWN",
+  MediaPlay: "KEYCODE_MEDIA_PLAY",
+  MediaPause: "KEYCODE_MEDIA_PAUSE",
+  MediaPlayPause: "KEYCODE_MEDIA_PLAY_PAUSE",
+  MediaStop: "KEYCODE_MEDIA_STOP",
+  MediaNext: "KEYCODE_MEDIA_NEXT",
+  MediaPrevious: "KEYCODE_MEDIA_PREVIOUS",
+  MediaRewind: "KEYCODE_MEDIA_REWIND",
+  MediaFastForward: "KEYCODE_MEDIA_FAST_FORWARD",
 }).reduce((keyMap, [key, value]) => {
   keyMap[key.toLowerCase().trim()] = value;
   return keyMap;
@@ -190,59 +214,71 @@ export class ADBClient {
       .filter(Boolean);
   }
 
-  async getInstalledApps() {
-    try {
-      // Get detailed package information including labels
-      const { stdout } = await this.shell(`pm list packages -f -U --show-versioncode`);
-      const packages: Array<{packageName: string, label?: string, versionCode?: string}> = [];
-
-      const lines = stdout.split('\n').filter(Boolean);
-      for (const line of lines) {
-        const match = line.match(/package:(.+)=(.+)\s+uid:(\d+)\s+versionCode:(\d+)/);
-        if (match) {
-          const [, apkPath, packageName, , versionCode] = match;
-          packages.push({
-            packageName,
-            versionCode
-          });
-        }
-      }
-
-      // Get app labels (display names) for each package
-      for (const pkg of packages) {
-        try {
-          const { stdout: labelOutput } = await this.shell(`pm dump ${pkg.packageName} | grep -A 1 "android:label" | head -2`);
-          const labelMatch = labelOutput.match(/android:label="([^"]+)"/);
-          if (labelMatch) {
-            pkg.label = labelMatch[1];
-          } else {
-            // Fallback: try to get label from application info
-            const { stdout: appInfo } = await this.shell(`pm dump ${pkg.packageName} | grep -A 5 "ApplicationInfo" | head -10`);
-            const fallbackMatch = appInfo.match(/name=([^\s]+)/);
-            if (fallbackMatch) {
-              pkg.label = fallbackMatch[1];
-            }
-          }
-        } catch (error) {
-          // If we can't get the label, continue without it
-          console.warn(`Could not get label for ${pkg.packageName}:`, error);
-        }
-      }
-
-      return packages;
-    } catch (error) {
-      // Fallback to basic package listing if detailed info fails
-      const packageNames = await this.listPackages();
-      return packageNames.map(name => ({ packageName: name }));
-    }
-  }
-
   async openApp(packageName: string) {
-    const result = await this.shell(`monkey -p ${packageName} 1`);
-    if (result.stderr && result.stderr.includes("No activities found")) {
-      throw new Error(`Failed to open app: ${result.stderr}`);
+    try {
+      // Method 1: Try using am start to launch the main activity
+      try {
+        const result = await this.shell(`am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER ${packageName}`);
+        if (!result.stderr || !result.stderr.includes("Error")) {
+          return result;
+        }
+      } catch (e) {
+        // Continue to next method
+      }
+
+      // Method 2: Try using pm to get the launch activity and start it specifically
+      try {
+        const { stdout: launchActivity } = await this.shell(`cmd package resolve-activity --brief ${packageName} | head -n 1`);
+        if (launchActivity && launchActivity.trim()) {
+          const result = await this.shell(`am start -n ${launchActivity.trim()}`);
+          if (!result.stderr || !result.stderr.includes("Error")) {
+            return result;
+          }
+        }
+      } catch (e) {
+        // Continue to next method
+      }
+
+      // Method 3: Use monkey command as fallback
+      const result = await this.shell(`monkey -p ${packageName} 1`);
+      
+      // Check for common error patterns
+      if (result.stderr) {
+        const stderr = result.stderr.toLowerCase();
+
+        if (stderr.includes("no activities found") || stderr.includes("no activities")) {
+          throw new Error(`Package "${packageName}" not found or has no launchable activities. Please verify the package name is correct and the app is installed.`);
+        }
+
+        if (stderr.includes("permission denied") || stderr.includes("security exception")) {
+          throw new Error(`Permission denied when trying to launch "${packageName}". This may be due to app restrictions or device security settings.`);
+        }
+
+        if (stderr.includes("device offline") || stderr.includes("device not found")) {
+          throw new Error(`Android device not connected or offline. Please check device connection and ADB status.`);
+        }
+
+        // Check for monkey-specific errors
+        if (stderr.includes("monkey aborted") || stderr.includes("killed")) {
+          throw new Error(`Failed to launch "${packageName}" using monkey command. The app may not be installed or may not have a launchable activity.`);
+        }
+
+        // If there's stderr but no specific error we recognize, still throw it
+        if (stderr.trim().length > 0) {
+          throw new Error(`Failed to open app "${packageName}": ${result.stderr.trim()}`);
+        }
+      }
+
+      return result;
+    } catch (error) {
+      // If it's already our custom error, re-throw it
+      if (error instanceof Error && (error.message.includes("Package") || error.message.includes("Permission") || error.message.includes("device"))) {
+        throw error;
+      }
+
+      // For other errors, provide a generic message with the original error
+      throw new Error(`Failed to open app "${packageName}": ${error instanceof Error ? error.message : String(error)}`);
     }
-    return result;
   }
 
   async dumpUI() {
@@ -256,32 +292,4 @@ export class ADBClient {
       throw new Error(`Failed to get UI hierarchy: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-
-  async checkDeviceConnection(): Promise<{ connected: boolean; devices: Array<{ id: string; status: string }> }> {
-    try {
-      const { stdout } = await execAsync(`"${this.adbPath}" devices`);
-      const lines = stdout.trim().split('\n');
-
-      // Skip the first line (header)
-      const deviceLines = lines.slice(1).filter(line => line.trim());
-
-      if (deviceLines.length === 0) {
-        return { connected: false, devices: [] };
-      }
-
-      const devices = deviceLines.map(line => {
-        const [id, status] = line.split('\t');
-        return { id: id.trim(), status: status.trim() };
-      });
-
-      // Check if any device is online/connected
-      const connected = devices.some(device => device.status === 'device' || device.status === 'online');
-
-      return { connected, devices };
-    } catch (error) {
-      throw new Error(`Failed to check device connection: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
 }
-
-export type { Coordinate };

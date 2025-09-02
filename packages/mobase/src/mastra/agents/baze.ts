@@ -1,18 +1,21 @@
 
 import { anthropic } from '@ai-sdk/anthropic';
+import { google } from '@ai-sdk/google';
+import { groq } from '@ai-sdk/groq';
 import { openai } from '@ai-sdk/openai';
 import { Agent } from '@mastra/core/agent';
-import { LibSQLStore } from '@mastra/libsql';
+import { fastembed } from '@mastra/fastembed';
+import { LibSQLStore, LibSQLVector } from '@mastra/libsql';
 import { Memory } from '@mastra/memory';
-import * as fs from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
-import { checkDeviceTool, listAppsTool, mobileComputerTool, openAppByNameTool, openAppTool, searchAppsTool } from '../../mobile/mobile_tools';
-
+import { checkDeviceTool, listAppsTool, mobileComputerTool, openAppTool, screenshotTool } from '../tools';
+import { agentdeploymentTool } from '../workflows/agentdeployment';
+import { prompt } from './prompt';
 interface BazeConfig {
   version: string;
   ai: {
-    provider: 'openai' | 'anthropic';
+    provider: 'openai' | 'anthropic' | 'groq' | 'google';
     apiKey: string;
     model: string;
   };
@@ -28,6 +31,10 @@ interface BazeConfig {
     memory: {
       enabled: boolean;
       databasePath: string;
+      lastMessages: number;
+      autoGenerateTitles: boolean;
+      semanticRecall: boolean;
+      workingMemory: boolean;
     };
   };
   ui: {
@@ -36,74 +43,57 @@ interface BazeConfig {
   };
 }
 
-function loadConfig(): BazeConfig | null {
-  // Prefer ~/.baze as canonical, fallback to ~/.automob for legacy
-  const alt = join(homedir(), '.baze', 'config.json');
-  const primary = join(homedir(), '.automob', 'config.json');
-  const configPath = fs.existsSync(alt) ? alt : primary;
-  if (!fs.existsSync(configPath)) {
-    return null;
-  }
-  try {
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as BazeConfig;
-    return config;
-  } catch (error) {
-    return null;
-  }
-}
+const config: BazeConfig = {
+  version: '1.0.0',
+  // ai: {
+  //   provider: 'groq',
+  //   apiKey: process.env.GROQ_API_KEY!,
+  //   model: 'openai/gpt-oss-20b',
+  // },
+  // ai: {
+  //   provider: 'google',
+  //   apiKey: process.env.GOOGLE_API_KEY!,
+  //   model: 'gemini-2.5-flash',
+  // },
+  ai: {
+    provider: 'openai',
+    apiKey: process.env.OPENAI_API_KEY!,
+    model: 'gpt-4.1',
+  },
+  mobile: {
+    deviceType: 'real',
+  },
+  agent: {
+    memory: {
+      enabled: true,
+      databasePath: join(homedir(), '.baze', 'memory.db'),
+      lastMessages: 10,
+      autoGenerateTitles: false,
+      semanticRecall: true,
+      workingMemory: true,
+    },
+  },
+  ui: {
+    theme: 'dark',
+    showTimestamps: true,
+  },
+};
 
 function getModelProvider(config: BazeConfig) {
   if (config.ai.provider === 'openai') {
     return openai(config.ai.model);
   } else if (config.ai.provider === 'anthropic') {
     return anthropic(config.ai.model);
+  } else if (config.ai.provider === 'groq') {
+    return groq(config.ai.model);
+  } else if (config.ai.provider === 'google') {
+    return google(config.ai.model);
   } else {
     throw new Error(`Unsupported AI provider: ${config.ai.provider}`);
   }
 }
 
-const mobileAgentInstructions = `
-You are an experienced mobile automation engineer specializing in Android device control.
-Your job is to navigate Android devices and perform actions to fulfill user requests using natural language.
-
-<guidelines>
-1. Always check device connection status first if you haven't recently verified it or if the user asks about device status.
-2. If the user asks to use a specific app in their request, use the open-app-by-name tool to find and open it by display name, not package name.
-3. When users mention app names in natural language (like "open Instagram", "launch WhatsApp", "open Credem"), use the open-app-by-name tool which supports fuzzy matching.
-4. Use ui_dump sparingly - only when you need to understand the current screen layout.
-5. When taking screenshots, use them to analyze visual content when UI dumps are insufficient.
-6. Always provide clear feedback about what actions you're taking.
-7. If an action fails, analyze the error and try alternative approaches.
-8. Be precise with coordinates when tapping or swiping.
-9. Use the search-apps tool to discover available apps when you need to see what apps are installed.
-10. The open-app-by-name tool can handle variations like "Credem" matching "Credem Banca" automatically.
-11. If you encounter connection errors or device-related issues, suggest using the check-device-connection tool.
-</guidelines>
-
-<examples>
-- User says "open Instagram" → use open-app-by-name with "instagram"
-- User says "launch Credem app" → use open-app-by-name with "credem"
-- User says "open WhatsApp" → use open-app-by-name with "whatsapp"
-- User says "show me my installed apps" → use search-apps with a broad query
-- User says "is my device connected?" → use check-device-connection tool
-- User says "check device status" → use check-device-connection tool
-</examples>
-
-<common_apps>
-- Instagram: com.instagram.android
-- WhatsApp: com.whatsapp
-- YouTube: com.google.android.youtube
-- Chrome: com.android.chrome
-- Gmail: com.google.android.gm
-- Maps: com.google.android.apps.maps
-- Phone: com.google.android.dialer
-- Messages: com.google.android.apps.messaging
-- Camera: com.android.camera
-- Settings: com.android.settings
-</common_apps>
-
-Use the available tools to interact with the Android device and fulfill user requests.
-`;
+const mobileAgentInstructions = prompt;
 
 // Set API key environment variable based on configuration
 function setApiKeyEnvironment(config: BazeConfig) {
@@ -111,13 +101,16 @@ function setApiKeyEnvironment(config: BazeConfig) {
     process.env.OPENAI_API_KEY = config.ai.apiKey;
   } else if (config.ai.provider === 'anthropic') {
     process.env.ANTHROPIC_API_KEY = config.ai.apiKey;
+  } else if (config.ai.provider === 'groq') {
+    process.env.GROQ_API_KEY = config.ai.apiKey;
+  } else if (config.ai.provider === 'google') {
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = config.ai.apiKey;
   }
 }
 
 export function createMobileAgent() {
-  const config = loadConfig();
-  if (!config) {
-    throw new Error('Baze configuration not found. Please run "baze init" first.');
+  if (!config.ai.apiKey) {
+    throw new Error(`${config.ai.provider.toUpperCase()}_API_KEY environment variable is required.`);
   }
 
   setApiKeyEnvironment(config);
@@ -129,31 +122,46 @@ export function createMobileAgent() {
     tools: {
       openApp: openAppTool,
       listApps: listAppsTool,
-      searchApps: searchAppsTool,
-      openAppByName: openAppByNameTool,
+      // searchApps: searchAppsTool,
       mobileComputer: mobileComputerTool,
       checkDevice: checkDeviceTool,
+      screenshot: screenshotTool,
+      agentdeployment: agentdeploymentTool,
     },
-    memory: config.agent.memory.enabled ? new Memory({
-      storage: new LibSQLStore({
-        url: `file:${config.agent.memory.databasePath}`,
-      }),
-    }) : undefined,
+    memory,
+    defaultGenerateOptions: {
+      maxSteps: 50, // Allow up to 50 steps (includes tool calls and responses)
+    },
+    defaultStreamOptions: {
+      maxSteps: 50, // Allow up to 50 steps for streaming
+    },
   });
 }
 
-// Lazy-loaded agent instance - only create when accessed
-let _mobileAgent: Agent | null = null;
-
-export const mobileAgent = new Proxy({} as Agent, {
-  get(target, prop) {
-    if (!_mobileAgent) {
-      _mobileAgent = createMobileAgent();
+const memory = new Memory({
+  storage: new LibSQLStore({
+    url: `file:${config.agent.memory.databasePath}`,
+  }),
+  embedder:fastembed,
+  vector: new LibSQLVector({
+    connectionUrl: "file:./local.db",
+  }),
+  options: {
+    threads: {
+      generateTitle : true
+    },
+    workingMemory: {
+      enabled: true,
+    },
+    semanticRecall: {
+      topK: 3, // Retrieve 3 most similar messages
+      messageRange: 2, // Include 2 messages before and after each match
+      scope: 'resource', 
     }
-    const value = (_mobileAgent as any)[prop];
-    return typeof value === 'function' ? value.bind(_mobileAgent) : value;
   }
 });
 
-// Export the instructions separately for reuse
-export { mobileAgentInstructions };
+
+// Create and export the mobile agent instance
+export const bazeAgent = createMobileAgent();
+
